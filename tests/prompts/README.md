@@ -24,7 +24,7 @@ branch, only its unmanaged branch is tested here.
 node --test "tests/prompts/*.test.mjs"     # this area only, from the repository root
 ```
 
-Level 1 only: nothing to install, no jsdom. The area imports only `helpers/core/` and its own
+Level 1 only (after `npm ci`, see [`../README.md`](../README.md)): no jsdom. The area imports only `helpers/core/` and its own
 `helpers/known-issues/prompts.mjs`, and has **no plugin**.
 
 ## Layout
@@ -44,6 +44,16 @@ tests/
     │                                      contracts, "Selection twins", "mail_text_body vs
     │                                      mail_plain_text_part", "The address placeholders..."
     ├── 05-attachments-headers.test.mjs    spec 03 "Built-in Placeholders", "Dynamic Placeholders"
+    ├── 06-qnote.test.mjs                  spec 03 "The QNote placeholders" (#980): js/mzta-qnote.js
+    │                                      (every access state, not installed, time-outs, unsupported
+    │                                      apiVersion, error replies, access-denied, chunks of 1000, the
+    │                                      prefetch) and the two placeholders (one getNotes, no getStatus,
+    │                                      '' on every failure, the preference, compose, prefetched notes);
+    │                                      the lazy batch prefetch, createExtBatch() (one getNotes per batch,
+    │                                      shared by concurrent messages, one time-out when QNote hangs,
+    │                                      never asked when no prompt uses it, a message outside the batch),
+    │                                      and the registry js/mzta-ext-integrations.js (a leaf module,
+    │                                      its placeholders, the per-call resolver)
     ├── 10-prompt-flags.test.mjs           spec 02 "The five boolean flags are normalized on read",
     │                                      normalizePromptFields(), normalizeEnabledToShowIn()
     ├── 11-prompt-views.test.mjs           spec 02 the three getters, "Reachability", "User Properties",
@@ -51,14 +61,24 @@ tests/
     ├── 12-prompt-storage.test.mjs         spec 02 the storage writers, saveSpecialPromptTexts()
     ├── 13a-migration-menu-order.test.mjs  spec 02 "Alphabetic-to-Position Migration" (it runs)
     ├── 13b-migration-menu-order-done.test.mjs   ... (it has run: nothing written)
+    ├── 13c-migration-menu-order-ids.test.mjs    ... (a custom prompt with a hidden special id stays custom)
     ├── 14-migration-enabled.test.mjs      spec 02 "Enabled-to-show_in Migration"
     ├── 15-export-import.test.mjs          spec 02 "Per-Prompt API Override Properties", export / import
+    ├── 16-allow-multi.test.mjs            spec 02 "Context Menu", "Built-in-only fields" (allow_multi)
+    ├── 17-prompt-ids.test.mjs             spec 02 "Prompt ids": the reserved prefix, the rename of a shipped
+    │                                      id at startup (migrateCustomPromptIdCollisions()) and on import
     ├── 20-prepare-prompt-golden.test.mjs  spec 02 + 03: preparePrompt(), from the golden fixtures
     ├── 21-finalize-prompts.test.mjs       spec 02 "Add tags: extra prompt statements", "Calendar event /
     │                                      task: reminder (#887)"; spec 03 the calendar address strip
     ├── 22-response-tags.test.mjs          spec 02 "The text carries the response format": getTagsFromResponse()
     ├── 23-translation-summary.test.mjs    spec 02 "Translate", "Summarize" (getSummaryLang()),
-    │                                      "Missing special prompts"; spec 03 "Who supplies the values"
+    │                                      "Missing special prompts", "Add tags: per-account settings"
+    │                                      (getDefaultLang()'s explicit language); spec 03 "Who supplies the values"
+    ├── 24-response-format-json.test.mjs   spec 02 "The text carries the response format": the JSON check
+    │                                      of the feature pages (specialPromptNeedsJson(), checkPromptTextJson())
+    ├── 25-calendar-categories.test.mjs    spec 02 "Calendar event: native categories", spec 03 "Native
+    │                                      calendar categories": the placeholder, getSparksCapabilities(),
+    │                                      normalizeCalendarCategories(), the placeholder as the switch
     └── 99-harness-known-issues.test.mjs   the known-issue shape
 ```
 

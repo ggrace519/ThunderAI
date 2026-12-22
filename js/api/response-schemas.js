@@ -166,6 +166,19 @@ export function toAnthropicTools(response_schema) {
 
 // ---- Non-streaming response extraction ------------------------------------
 
+// Read a whole non-streaming response and extract its structured JSON text. A
+// body that is not JSON gives '' (see extractStructuredText()); a connection that
+// breaks, stalls or is stopped while reading rejects, for the worker to report.
+export async function readStructuredText(llm, response, logger) {
+    const body = await response.text();
+    try {
+        return extractStructuredText(llm, JSON.parse(body));
+    } catch (e) {
+        logger.error('Error parsing structured response: ' + e);
+        return '';
+    }
+}
+
 // Extract the structured JSON text from a parsed non-streaming response.
 // Returns '' when the expected shape is missing (caller falls back to the
 // legacy free-text parsing, which then reports its own error).
@@ -178,8 +191,13 @@ export function extractStructuredText(llm, responseData) {
             const msgOutput = responseData.output?.find(o => o.type === 'message');
             return msgOutput?.content?.find(c => c.type === 'output_text')?.text ?? '';
         }
-        case 'openai_comp_api':
-            return responseData.choices?.[0]?.message?.content ?? '';
+        case 'openai_comp_api': {
+            // A string, or an array of typed chunks (Mistral's reasoning models):
+            // the answer is the "text" ones.
+            const content = responseData.choices?.[0]?.message?.content ?? '';
+            if (!Array.isArray(content)) return content;
+            return content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('');
+        }
         case 'google_gemini_api': {
             // Parts flagged thought: true carry the model's reasoning (returned
             // because includeThoughts is requested); the answer is the rest.

@@ -27,6 +27,7 @@ import {
 import { getSpecialPrompts } from './mzta-prompts.js';
 import * as promptGuard from './mzta-prompt-guard.js';
 import { mztaPrefs } from './mzta-prefs.js';
+import { createExtBatch } from './mzta-ext-integrations.js';
 
 // Per-feature settings of the AI reminder [#887]: same logic for calendar events
 // and tasks, only the prefs and the format instruction (reference date) differ.
@@ -89,7 +90,8 @@ export const taPromptUtils = {
             add_guard_preamble = true,
             // True when the prompt runs in a compose window: the selection is
             // then the user's own draft (see COMPOSE_TRUSTED_PLACEHOLDERS).
-            is_compose = false
+            is_compose = false,
+            ext_integration_data = {}   // see getPlaceholdersValues()
         } = args || {};
 
         let fullPrompt = '';
@@ -137,10 +139,11 @@ export const taPromptUtils = {
             // Strip the rendered-body placeholders before substitution when the
             // prompt opts out of sending the body. They are removed (not blanked
             // via replacements) because an empty replacement would otherwise
-            // leave the literal placeholder in the prompt.
+            // leave the literal placeholder in the prompt. The body can carry a
+            // character limit ({%mail_text_body:2000%}).
             let prompt_text = curr_prompt.text;
             if(dont_send_body){
-                prompt_text = prompt_text.replace(/{%\s*mail_text_body\s*%}/g, '').replace(/{%\s*mail_html_body\s*%}/g, '');
+                prompt_text = prompt_text.replace(/{%\s*mail_text_body(?::[^%]*)?\s*%}/g, '').replace(/{%\s*mail_html_body\s*%}/g, '');
             }
             let finalSubs = await placeholdersUtils.getPlaceholdersValues({
                 prompt_text: prompt_text,
@@ -153,7 +156,8 @@ export const taPromptUtils = {
                 selection_text: selection_text,
                 selection_html: selection_html,
                 tags_full_list: tags_full_list,
-                dont_send_body: dont_send_body
+                dont_send_body: dont_send_body,
+                ext_integration_data: ext_integration_data
             });
             if (guard_enabled) {
                 finalSubs = taPromptUtils.wrapUntrustedSubs(finalSubs, guard_marker, { isCompose: is_compose });
@@ -210,6 +214,13 @@ export const taPromptUtils = {
         return taPromptUtils.appendReminderStatements(fullPrompt, 'calendar', promptTemplate, reminder_enabled, reminder_rules);
     },
 
+    // Whether a calendar prompt asks for categories. The prompt decides, as it does for
+    // attendees: it asks by holding the {%calendar_categories%} placeholder, which gives the
+    // model the list to choose from. promptTemplate is the prompt as saved, NOT the resolved one.
+    calendarCategoriesAsked(promptTemplate){
+        return placeholdersUtils.hasPlaceholder(String(promptTemplate ?? ''), 'calendar_categories');
+    },
+
     finalizePrompt_get_task(fullPrompt, promptTemplate = '', reminder_enabled = false, reminder_rules = ''){
         return taPromptUtils.appendReminderStatements(fullPrompt, 'task', promptTemplate, reminder_enabled, reminder_rules);
     },
@@ -255,7 +266,10 @@ export const taPromptUtils = {
         return fullPrompt;
     },
 
-    async getDefaultLang(curr_prompt){
+    // default_lang: the language to use instead of the default_chatgpt_lang preference (Add
+    // Tags passes the value resolved for the message's account, add_tags_account_settings).
+    // Omitted (undefined), the preference is read, as it has always been.
+    async getDefaultLang(curr_prompt, default_lang = undefined){
         if(String(curr_prompt?.define_response_lang) != "1"){
             return '';
         }
@@ -264,8 +278,11 @@ export const taPromptUtils = {
         if(SAME_LANGUAGE_PROMPT_IDS.includes(curr_prompt.id)){
             return browser.i18n.getMessage("reply_same_lang");
         }
-        let prefs = await mztaPrefs.getPrefs(['default_chatgpt_lang']);
-        const lang = String(prefs.default_chatgpt_lang ?? '').trim();
+        if(default_lang === undefined){
+            let prefs = await mztaPrefs.getPrefs(['default_chatgpt_lang']);
+            default_lang = prefs.default_chatgpt_lang;
+        }
+        const lang = String(default_lang ?? '').trim();
         if(lang === ''){
             return browser.i18n.getMessage("reply_same_lang");
         }
@@ -295,7 +312,9 @@ export const taPromptUtils = {
         return { chatgpt_lang: '', force_lang_statement: browser.i18n.getMessage("prompt_summarize_force_lang") + " " + lang + "." };
     },
 
-    async buildSummaryPrompt(messageDataArray) {
+    // ext_integration_data: the caller's, when the messages belong to a larger batch (a
+    // processEmails() run hands its own on); otherwise these messages are the batch.
+    async buildSummaryPrompt(messageDataArray, ext_integration_data = null) {
         const specialPrompts = await getSpecialPrompts();
         const prompt = specialPrompts.find(p => p.id === 'prompt_summarize');
         const prompt_email = specialPrompts.find(p => p.id === 'prompt_summarize_email_template');
@@ -311,6 +330,12 @@ export const taPromptUtils = {
             curr_prompt: prompt_email_separator,
             chatgpt_lang: chatgpt_lang,
         });
+
+        // The data of the external integrations the per-mail template uses, read once for all
+        // the messages instead of once per message, and only if the template uses one.
+        if (!ext_integration_data) {
+            ext_integration_data = { batch: createExtBatch(messageDataArray.map(entry => entry?.message?.headerMessageId)) };
+        }
 
         const messages_list = [];
         for (let entry of messageDataArray) {
@@ -341,6 +366,7 @@ export const taPromptUtils = {
                 msg_text: bodyHtml,
                 // One preamble for the whole multi-email prompt, added below.
                 add_guard_preamble: false,
+                ext_integration_data: ext_integration_data,
             }));
         }
 
@@ -358,7 +384,9 @@ export const taPromptUtils = {
 
     // messageId is needed for the body: getMailInlineTextParts() asks the API for
     // the inline text parts directly. fullMessage stays for the subject header.
-    async buildTranslationPrompt(fullMessage, messageId) {
+    // ext_integration_data is handed on to getPlaceholdersValues(): no curr_message is passed
+    // here, so its header_message_id is what the external integrations (QNote) look up.
+    async buildTranslationPrompt(fullMessage, messageId, ext_integration_data = {}) {
         const specialPrompts = await getSpecialPrompts();
         const prompt = specialPrompts.find(p => p.id === 'prompt_translate_this');
 
@@ -383,10 +411,25 @@ export const taPromptUtils = {
         const bodyHtml = await getMailInlineTextParts(messageId);
         const mailSubject = fullMessage.headers?.subject?.[0] || '';
 
+        // The text body, read the same way as buildSummaryPrompt() does, so that
+        // {%mail_text_body%} and {%mail_text_body_or_selected%} (and their :N limit) are
+        // not empty in a user's translation prompt. Only when one of them is in the
+        // prompt: the shipped text uses {%mail_html_body%} and needs no conversion.
+        let bodyText = '';
+        if (placeholdersUtils.hasPlaceholder(promptText, 'mail_text_body')
+            || placeholdersUtils.hasPlaceholder(promptText, 'mail_text_body_or_selected')) {
+            bodyText = htmlBodyToPlainText(bodyHtml.html);
+            if (bodyText.length === 0) {
+                bodyText = cleanupNewlines(bodyHtml.text || '');
+            }
+        }
+
         let finalSubs = await placeholdersUtils.getPlaceholdersValues({
             prompt_text: promptText,
+            body_text: bodyText,
             msg_text: { html: bodyHtml.html, text: bodyHtml.text },
             mail_subject: mailSubject,
+            ext_integration_data: ext_integration_data,
         });
 
         const guard_enabled = await taPromptUtils.isInjectionGuardEnabled();
