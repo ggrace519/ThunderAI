@@ -58,6 +58,23 @@ describe.each(Object.keys(WORKERS))('structured reply: %s worker', (name) => {
     expect(types(posted)).not.toContain('newToken');
   });
 
+  it('a slow body that keeps arriving is not a stall', async () => {
+    const text = JSON.stringify(WORKERS[name]);
+    const trickle = () => new ReadableStream({
+      async start(controller) {
+        for (let i = 0; i < 6; i++) {
+          controller.enqueue(new TextEncoder().encode(' '));
+          await new Promise(r => setTimeout(r, 100));
+        }
+        controller.enqueue(new TextEncoder().encode(text));
+        controller.close();
+      },
+    });
+    const posted = await start(name, trickle, { api_stream_idle_timeout: 300 });
+    await vi.waitFor(() => expect(types(posted)).toContain('tokensDone'), { timeout: 3000 });
+    expect(types(posted)).not.toContain('error');
+  });
+
   it('Stop ends it with no error', async () => {
     const posted = await start(name, stalled);
     await vi.waitFor(() => expect(types(posted)).toContain('messageSent'));
@@ -66,4 +83,11 @@ describe.each(Object.keys(WORKERS))('structured reply: %s worker', (name) => {
     await vi.waitFor(() => expect(types(posted)).toContain('tokensDone'));
     expect(types(posted)).not.toContain('error');
   });
+});
+
+it('OpenAI-compatible: an error sent with a 200 is reported', async () => {
+  const posted = await start('openai_comp', () => JSON.stringify({ error: { message: 'Provider returned error' } }));
+  await vi.waitFor(() => expect(types(posted)).toContain('error'));
+  expect(posted.find(m => m.type === 'error').payload).toContain('Provider returned error');
+  expect(types(posted)).not.toContain('tokensDone');
 });

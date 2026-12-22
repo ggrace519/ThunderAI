@@ -166,16 +166,26 @@ export function toAnthropicTools(response_schema) {
 
 // ---- Non-streaming response extraction ------------------------------------
 
-// Read a whole non-streaming response and extract its structured JSON text. A
-// body that is not JSON gives '' (see extractStructuredText()); a connection that
-// breaks, stalls or is stopped while reading rejects, for the worker to report.
-export async function readStructuredText(llm, response, logger) {
-    const body = await response.text();
+// Read a whole non-streaming response and parse it, calling onActivity() on every
+// chunk (the idle timeout: a body that keeps arriving is not stalled). A body that
+// is not JSON gives null; a connection that breaks, stalls or is stopped while
+// reading rejects, for the worker to report.
+export async function readStructuredReply(response, logger, onActivity) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let body = '';
+    while (true) {
+        const { done, value } = await reader.read();
+        onActivity();
+        if (done) break;
+        body += decoder.decode(value, { stream: true });
+    }
+    body += decoder.decode();
     try {
-        return extractStructuredText(llm, JSON.parse(body));
+        return JSON.parse(body);
     } catch (e) {
         logger.error('Error parsing structured response: ' + e);
-        return '';
+        return null;
     }
 }
 

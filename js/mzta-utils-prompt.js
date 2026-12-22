@@ -143,7 +143,7 @@ export const taPromptUtils = {
             // character limit ({%mail_text_body:2000%}).
             let prompt_text = curr_prompt.text;
             if(dont_send_body){
-                prompt_text = prompt_text.replace(/{%\s*mail_text_body(?::[^%]*)?\s*%}/g, '').replace(/{%\s*mail_html_body\s*%}/g, '');
+                prompt_text = prompt_text.replace(/{%\s*mail_text_body\s*(?::.*?)?%}/g, '').replace(/{%\s*mail_html_body\s*%}/g, '');
             }
             let finalSubs = await placeholdersUtils.getPlaceholdersValues({
                 prompt_text: prompt_text,

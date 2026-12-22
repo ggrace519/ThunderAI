@@ -15,7 +15,9 @@ permissions:
 
 jobs:
   delete-branch:
+    # fork: upstream's own automation; never act on the fork's PRs, issues or branches
     if: >-
+      github.repository == 'micz/ThunderAI' &&
       github.event.pull_request.merged == true &&
       github.event.pull_request.user.login == 'github-actions[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository

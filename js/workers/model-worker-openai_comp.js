@@ -43,7 +43,10 @@ import {
     nextUsageMessageId,
     postUsageData
 } from './usage-emitter.js';
-import { readStructuredText } from '../api/response-schemas.js';
+import {
+    extractStructuredText,
+    readStructuredReply
+} from '../api/response-schemas.js';
 
 let openai_comp = null;
 let response_schema = null;
@@ -259,7 +262,7 @@ self.onmessage = async function(event) {
         const idle = createIdleTimer(idleTimeoutMs, () => turnAbort.abort(idleTimeoutReason(idleTimeoutMs)));
         idle.start();
         streamAbort = turnAbort;
-        // fork: a structured reply is not a stream, readStructuredText() reads it whole
+        // fork: a structured reply is not a stream, readStructuredReply() reads it whole
         const reader = response_schema ? null : response.body.getReader();
         const decoder = new TextDecoder("utf-8");
         let buffer = '';
@@ -268,7 +271,16 @@ self.onmessage = async function(event) {
             // fork: structured output: the whole (non-streaming) response is one token.
             // Inside this try, so the idle timeout and Stop cover its body too.
             if (response_schema) {
-                const structured_text = await readStructuredText('openai_comp_api', response, taLog);
+                const reply = await readStructuredReply(response, taLog, () => idle.touch());
+                // An error sent with a 200 [#1044], shown as the streaming path shows it.
+                if (isStreamErrorFrame(reply)) {
+                    const replyError = extractErrorMessage(reply);
+                    console.error('[ThunderAI] OpenAI Comp error in the reply: ' + replyError);
+                    abandonTurn();
+                    postMessage({ type: 'error', payload: i18nStrings["OpenAIComp_api_request_failed"] + ": " + replyError });
+                    return;
+                }
+                const structured_text = extractStructuredText('openai_comp_api', reply);
                 conversationHistory.push({ role: 'assistant', content: structured_text });
                 postMessage({ type: 'newToken', payload: { token: structured_text } });
                 postMessage({ type: 'tokensDone' });
