@@ -6,6 +6,27 @@ untouched so upstream syncs merge cleanly.
 
 ## [Unreleased]
 
+### Changed
+- Updated to upstream ThunderAI **5.3.0** (from 5.1.1). ChatGPT Web works again
+  with the new ChatGPT interface; saved spam reports, summaries and translations
+  move to a dedicated database with a backup copy, with a new Saved data page to
+  view and clean them; Add Tags can have its own settings per account; the
+  calendar event prompt can pick existing Thunderbird categories; new QNote
+  placeholders, "Insert at cursor position" action and character limits on the
+  body placeholders; server addresses are checked more strictly (a remote
+  `http://` server needs your permission). See upstream's `CHANGELOG.md` for
+  the full list.
+- The prompt-injection guard covers the new character-limited body placeholders,
+  and its saved warnings are kept when the stored data moves to the database.
+
+### Fixed
+- "Don't send the body" also removes `{%mail_text_body:N%}`, the new form with a
+  character limit, so the body is not sent through it.
+- Automatic tagging and spam checks with structured output now stop with an error
+  when the server stalls halfway through its answer, as other requests do.
+- Structured output works with OpenAI-compatible servers that answer in typed
+  chunks (Mistral's reasoning models).
+
 ## [5.1.1-fork.1] - 2026-11-01
 
 ### Added

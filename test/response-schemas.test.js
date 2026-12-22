@@ -96,6 +96,11 @@ describe('extractStructuredText', () => {
     expect(extractStructuredText('openai_comp_api', data)).toBe('{"tags":["Work"]}');
   });
 
+  it('OpenAI-compatible: typed content chunks give their text, not the reasoning', () => {
+    const content = [{ type: 'thinking', thinking: [{ type: 'text', text: 'hmm' }] }, { type: 'text', text: '{"tags":' }, { type: 'text', text: '["a"]}' }];
+    expect(extractStructuredText('openai_comp_api', { choices: [{ message: { content } }] })).toBe('{"tags":["a"]}');
+  });
+
   it('Gemini: candidates content parts text', () => {
     const data = { candidates: [{ content: { parts: [{ text: '{"tags":["Invoices"]}' }] } }] };
     expect(extractStructuredText('google_gemini_api', data)).toBe('{"tags":["Invoices"]}');

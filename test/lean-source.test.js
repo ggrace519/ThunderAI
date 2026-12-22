@@ -192,14 +192,14 @@ describe('trimHeadersBlock', () => {
     'Subject: Anthropic API Digest',
     ' continued subject',
     'X-Gm-Message-State: AOJu0YxiKi1+HpLeGErLUwjm',
-    'To: ggrace@519lab.com',
+    'To: user@example.com',
   ].join('\n');
 
   it('keeps security headers and drops signature/meta blobs', () => {
     const out = trimHeadersBlock(RAW);
     expect(out).toContain('Authentication-Results: dkim=pass; dmarc=pass; spf=pass');
     expect(out).toContain('From: n8n@gracepc.net');
-    expect(out).toContain('To: ggrace@519lab.com');
+    expect(out).toContain('To: user@example.com');
     expect(out).toContain('Return-Path: n8n@gracepc.net');
     expect(out).not.toContain('DKIM-Signature');
     expect(out).not.toContain('axsc5YBeWn1QCDMXZH0n0Mg');

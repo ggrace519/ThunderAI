@@ -22,8 +22,20 @@
 
 import {
     OpenAIComp,
-    extractUsage
+    extractErrorMessage,
+    extractUsage,
+    findErrorMessage,
+    isStreamErrorFrame,
+    normalizeChatContent
 } from '../api/openai_comp.js';
+import {
+    createIdleTimer,
+    idleTimeoutMessage,
+    idleTimeoutReason,
+    isUserStopReason,
+    resolveIdleTimeoutMs,
+    userStopReason
+} from '../api/api-idle-timer.js';
 import { readResponseBody } from '../api/api-retry.js';
 import { taLogger } from '../mzta-logger.js';
 import {
@@ -31,7 +43,10 @@ import {
     nextUsageMessageId,
     postUsageData
 } from './usage-emitter.js';
-import { extractStructuredText } from '../api/response-schemas.js';
+import {
+    extractStructuredText,
+    readStructuredReply
+} from '../api/response-schemas.js';
 
 let openai_comp = null;
 let response_schema = null;
@@ -40,9 +55,14 @@ let i18nStrings = null;
 let do_debug = false;
 let taLog = null;
 // Set only while waiting for the response headers (including the retry
-// backoff): Stop aborts the request then. Once streaming has started the
-// stopStreaming flag takes over, so a pending reader.read() is never rejected.
+// backoff): Stop aborts the request then, and the turn ends as requestAborted.
 let requestAbort = null;
+// The turn's controller while its stream is read: Stop aborts it with
+// userStopReason(), which ends a pending reader.read() at once, a stall
+// included, and the turn ends as a Stop (stopTurn()).
+let streamAbort = null;
+// ms without any data before a stream is given up (api_stream_idle_timeout, 0 = never).
+let idleTimeoutMs = 0;
 
 let conversationHistory = [];
 let assistantResponseAccumulator = '';
@@ -62,7 +82,7 @@ export function getUsageData() {
 }
 
 // Only the provider, the model and the token counts. Never the request URL or the
-// headers: Gemini and some OpenAI-compatible endpoints carry the API key in the
+// headers: some OpenAI-compatible endpoints carry the API key in the
 // query string, and a header map carries it outright.
 function logUsageData(usage) {
     if (!taLog || !taLog.do_debug || usage === null) return;
@@ -108,6 +128,26 @@ function streamErrorText(error) {
     return i18nStrings["OpenAIComp_api_request_failed"] + ": " + (error && error.message ? error.message : String(error));
 }
 
+// A turn stopped by the user once streaming, between two chunks (the stopStreaming
+// flag) or during a pending read (userStopReason()): the partial answer stays in the
+// history and the turn ends with tokensDone, as a completed one.
+function stopTurn() {
+    stopStreaming = false;
+    taLog.log("AI full reasoning [STOPPED]: " + thinkingAccumulator);
+    taLog.log("AI full response [STOPPED]: " + assistantResponseAccumulator);
+    conversationHistory.push({ role: 'assistant', content: assistantResponseAccumulator });
+    assistantResponseAccumulator = '';
+    // Separate from tokensDone and free of any response text: see usage-emitter.js.
+    postUsageData(usageData, usageMessageId);
+    postMessage({ type: 'tokensDone', payload: { thinking: thinkingAccumulator } });
+    thinkingAccumulator = '';
+}
+
+// The text of a stream cut by the idle timeout.
+function idleTimeoutText() {
+    return i18nStrings["OpenAIComp_api_request_failed"] + ": " + idleTimeoutMessage(i18nStrings, idleTimeoutMs);
+}
+
 self.onmessage = async function(event) {
     if (event.data.type === 'init') {
         response_schema = event.data.response_schema || null;
@@ -120,9 +160,13 @@ self.onmessage = async function(event) {
                 config[newKey] = event.data[key];
             }
         }
+        // Checked again by the class before every request: a worker has no UI to ask
+        // with, so it only knows the origins the window or the background approved.
+        config.approved_insecure_origins = event.data.approved_insecure_origins;
         openai_comp = new OpenAIComp(config);
         do_debug = event.data.do_debug;
         i18nStrings = event.data.i18nStrings;
+        idleTimeoutMs = resolveIdleTimeoutMs(event.data.api_stream_idle_timeout);
         taLog = new taLogger('model-worker-openai_comp', do_debug);
         initUsageEmitter(event.data);
     } else if (event.data.type === 'chatMessage') {
@@ -131,11 +175,19 @@ self.onmessage = async function(event) {
         usageMessageId = nextUsageMessageId();
 
         requestAbort = new AbortController();
+        // Kept past `requestAbort = null`: the idle timeout of the stream aborts it.
+        const turnAbort = requestAbort;
         const response = await openai_comp.fetchResponse(conversationHistory, 0, {
             signal: requestAbort.signal,
             logger: taLog,
             onRetry: (info) => postMessage({ type: 'newRetryAttempt', payload: info }),
         });
+        // The redirect outcome of the request, saved by whoever owns this worker
+        // (js/mzta-endpoint-redirects.js): a worker has no browser.storage [#1000].
+        // The host and the outcome only, never the API key.
+        if (openai_comp.redirect_info !== null) {
+            postMessage({ type: 'endpoint_redirect', payload: { host: openai_comp.host, info: openai_comp.redirect_info } });
+        }
         postMessage({ type: 'messageSent' });
 
         // The body of an HTTP error is read while Stop can still abort it (an abort
@@ -168,13 +220,27 @@ self.onmessage = async function(event) {
                 // Network-level failure: no status/statusText exist on the returned object,
                 // and error_message already carries the provider name.
                 error_text = error_message;
+                // A redirect that could not be followed, or that ended in an error [#1000]:
+                // say so, and how to fix it.
+                if (response.is_redirect === true && i18nStrings?.api_error_redirect) {
+                    error_text = i18nStrings.api_error_redirect;
+                }
             }else{
+                // The message in its known places (extractErrorMessage(), #1044), then the
+                // whole JSON body; a body that is not JSON, or has no message, is shown as
+                // it is, once; an empty one (or never arrived) gives way to the statusText.
+                let errorJSON;
                 try{
-                    const errorJSON = JSON.parse(errorBodyText);
-                    errorDetail = JSON.stringify(errorJSON);
-                    error_message = errorJSON.error.message;
+                    errorJSON = JSON.parse(errorBodyText);
                 }catch(e){
-                    error_message = response.statusText;
+                    errorJSON = undefined;
+                }
+                const found = findErrorMessage(errorJSON);
+                if(found !== ''){
+                    error_message = found;
+                    errorDetail = JSON.stringify(errorJSON);
+                }else{
+                    error_message = extractErrorMessage(errorBodyText) || response.statusText;
                 }
                 taLog.log("error_message: " + JSON.stringify(error_message));
                 error_text = i18nStrings["OpenAIComp_api_request_failed"] + ": " + response.status + " " + response.statusText + ", Detail: " + error_message + (errorDetail ? " " + errorDetail : "");
@@ -188,41 +254,47 @@ self.onmessage = async function(event) {
             throw new Error("[ThunderAI] OpenAI Comp API request failed: " + error_text);
         }
 
-        // Structured output: parse the whole (non-streaming) response and
-        // emit it as a single token, then finish.
-        if (response_schema) {
-            let structured_text = '';
-            try {
-                structured_text = extractStructuredText('openai_comp_api', await response.json());
-            } catch (e) {
-                taLog.error("Error parsing structured response: " + e);
-            }
-            conversationHistory.push({ role: 'assistant', content: structured_text });
-            postMessage({ type: 'newToken', payload: { token: structured_text } });
-            postMessage({ type: 'tokensDone' });
-            return;
-        }
-
-        const reader = response.body.getReader();
+        // The idle timeout of the stream (#999). Started only now: until the headers the
+        // per-attempt timeout and the retries of fetchWithRetry() apply, and a stall from
+        // here on is never retried. When it fires, the turn's controller is aborted with its
+        // own reason, which errors the pending reader.read(); a Stop does the same with another
+        // reason (streamAbort), so the catch below tells the three endings apart.
+        const idle = createIdleTimer(idleTimeoutMs, () => turnAbort.abort(idleTimeoutReason(idleTimeoutMs)));
+        idle.start();
+        streamAbort = turnAbort;
+        // fork: a structured reply is not a stream, readStructuredReply() reads it whole
+        const reader = response_schema ? null : response.body.getReader();
         const decoder = new TextDecoder("utf-8");
         let buffer = '';
 
         try {
+            // fork: structured output: the whole (non-streaming) response is one token.
+            // Inside this try, so the idle timeout and Stop cover its body too.
+            if (response_schema) {
+                const reply = await readStructuredReply(response, taLog, () => idle.touch());
+                // An error sent with a 200 [#1044], shown as the streaming path shows it.
+                if (isStreamErrorFrame(reply)) {
+                    const replyError = extractErrorMessage(reply);
+                    console.error('[ThunderAI] OpenAI Comp error in the reply: ' + replyError);
+                    abandonTurn();
+                    postMessage({ type: 'error', payload: i18nStrings["OpenAIComp_api_request_failed"] + ": " + replyError });
+                    return;
+                }
+                const structured_text = extractStructuredText('openai_comp_api', reply);
+                conversationHistory.push({ role: 'assistant', content: structured_text });
+                postMessage({ type: 'newToken', payload: { token: structured_text } });
+                postMessage({ type: 'tokensDone' });
+                return;
+            }
             while (true) {
                 if (stopStreaming) {
-                    stopStreaming = false;
                     reader.cancel();
-                    taLog.log("AI full reasoning [STOPPED]: " + thinkingAccumulator);
-                    taLog.log("AI full response [STOPPED]: " + assistantResponseAccumulator);
-                    conversationHistory.push({ role: 'assistant', content: assistantResponseAccumulator });
-                    assistantResponseAccumulator = '';
-                    // Separate from tokensDone and free of any response text: see usage-emitter.js.
-                    postUsageData(usageData, usageMessageId);
-                    postMessage({ type: 'tokensDone', payload: { thinking: thinkingAccumulator } });
-                    thinkingAccumulator = '';
+                    stopTurn();
                     break;
                 }
                 const { done, value } = await reader.read();
+                // Any bytes are activity, keep-alives (pings, comments, empty lines) included.
+                idle.touch();
                 if (done) {
                     taLog.log("AI full reasoning: " + thinkingAccumulator);
                     taLog.log("AI full response: " + assistantResponseAccumulator);
@@ -269,7 +341,14 @@ self.onmessage = async function(event) {
                     taLog.error("Error parsing lines: " + e);
                 }
     
+                let streamError = null;
                 for (const parsedLine of parsedLines) {
+                    // An error sent after the 200, in the stream itself [#1044]: the turn
+                    // fails with it, shown like an HTTP error, never only logged.
+                    if (isStreamErrorFrame(parsedLine)) {
+                        streamError = extractErrorMessage(parsedLine);
+                        break;
+                    }
                     // Read before the `choices` guard below, not after: the frame that
                     // carries the usage is precisely a frame with an empty choices array,
                     // which that guard skips. Absent on the many servers that ignore
@@ -288,7 +367,9 @@ self.onmessage = async function(event) {
                         if (taLog.do_debug) taLog.warn("No choices found in parsed line: " + JSON.stringify(parsedLine));
                         continue;
                     }
-                    const { delta } = choices[0];
+                    // A server that answers a streamed request with a whole completion sends
+                    // `message` instead of `delta`: read the same fields from it.
+                    const delta = choices[0].delta ?? choices[0].message;
                     if (!delta || typeof delta !== 'object') {
                         continue;
                     }
@@ -298,22 +379,51 @@ self.onmessage = async function(event) {
                         thinkingAccumulator += thinkingToken;
                         postMessage({ type: 'newThinkingToken', payload: { token: thinkingToken } });
                     }
-                    const { content } = delta;
-                    // Update the UI with the new content
-                    if (content) {
-                        assistantResponseAccumulator += content;
-                        postMessage({ type: 'newToken', payload: { token: content } });
+                    // The content is a string, or an array of typed chunks (Mistral's
+                    // reasoning models, #1044): its "thinking" chunks go to the reasoning
+                    // block, its "text" chunks to the answer.
+                    const content = normalizeChatContent(delta.content, taLog);
+                    if (content.thinking) {
+                        thinkingAccumulator += content.thinking;
+                        postMessage({ type: 'newThinkingToken', payload: { token: content.thinking } });
                     }
+                    // Update the UI with the new content
+                    if (content.text) {
+                        assistantResponseAccumulator += content.text;
+                        postMessage({ type: 'newToken', payload: { token: content.text } });
+                    }
+                }
+                if (streamError !== null) {
+                    console.error('[ThunderAI] OpenAI Comp error in the stream: ' + streamError);
+                    reader.cancel().catch(() => {});
+                    abandonTurn();
+                    postMessage({ type: 'error', payload: i18nStrings["OpenAIComp_api_request_failed"] + ": " + streamError });
+                    break;
                 }
             }
         } catch (error) {
-            // The connection broke while reading: report it, never end the turn silently.
-            console.error('[ThunderAI] OpenAI Comp stream interrupted:', error);
-            abandonTurn();
-            postMessage({ type: 'error', payload: streamErrorText(error) });
+            if (isUserStopReason(turnAbort.signal.reason)) {
+                // Stop ended the pending read, a stall included: the turn ends as after
+                // a Stop between two chunks, with no error.
+                stopTurn();
+            } else {
+                // The connection broke while reading, or the idle timeout cut it: report it,
+                // never end the turn silently.
+                console.error('[ThunderAI] OpenAI Comp stream interrupted:', error);
+                abandonTurn();
+                if (idle.fired) {
+                    postMessage({ type: 'error', payload: idleTimeoutText() });
+                } else {
+                    postMessage({ type: 'error', payload: streamErrorText(error) });
+                }
+            }
+        } finally {
+            idle.stop();
+            streamAbort = null;
         }
     } else if (event.data.type === 'stop') {
         stopStreaming = true;
         if (requestAbort) requestAbort.abort();
+        if (streamAbort) streamAbort.abort(userStopReason());
     }
 };
