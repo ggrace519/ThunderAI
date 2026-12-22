@@ -7,8 +7,9 @@
 # promotion (its tag does not exist yet). See DECISIONS.md "Fork release channel".
 #
 # The commit is made through the GitHub API (ghcommit-action), so it shows as Verified.
-# GitHub does not start workflows for PRs opened with GITHUB_TOKEN, so the release PR shows no
-# checks; CI runs on the develop push after the merge and on the promotion PR.
+# The branch, the commit and the PR are made as the release app (the one promote.yml uses), so CI
+# runs on the release PR by itself. While RELEASE_APP_CLIENT_ID is unset they fall back to
+# GITHUB_TOKEN, and GitHub starts no checks on the PR.
 name: prepare-release
 
 on:
@@ -61,12 +62,24 @@ jobs:
         if: steps.pending.outputs.action == 'prepare'
         run: node .github/scripts/fork-release.mjs prepare "$(date -u +%F)"
 
+      # No continue-on-error: an app that is configured but cannot mint a token fails the run
+      # instead of quietly falling back to GITHUB_TOKEN.
+      - name: Mint the app token
+        id: app
+        if: steps.pending.outputs.action == 'prepare' && vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       # The branch is reset to the current develop on every run, so an open release PR always
       # carries every entry merged so far.
       - name: Create or reset the release branch
         if: steps.pending.outputs.action == 'prepare'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           BRANCH: ${{ steps.prep.outputs.branch }}
         run: |
           set -euo pipefail
@@ -86,12 +99,12 @@ jobs:
           branch: ${{ steps.prep.outputs.branch }}
           file_pattern: 'FORK_CHANGELOG.md manifest.json'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
 
       - name: Open the pull request, or leave the refreshed one open
         if: steps.pending.outputs.action == 'prepare'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           BRANCH: ${{ steps.prep.outputs.branch }}
           VERSION: ${{ steps.prep.outputs.version }}
           TAG: ${{ steps.prep.outputs.tag }}
