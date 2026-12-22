@@ -114,14 +114,92 @@ function keepOutOfInjected(range) {
   }
 }
 
-// The insertion of replaceSelectedText and insertReply. It goes through the editor
+// The font the editor gives typed text at the current selection: {face, size}, or null when it is
+// the default one. Thunderbird applies the compose font of its settings (msgcompose.font_face /
+// font_size) as the editor's pending style (cmd_fontFace / fontSize on a collapsed selection), so
+// typed text gets a <font face> / <tt> / <font size> - but execCommand('insertHTML') ignores that
+// style, and an answer made of <p> blocks came out in the proportional default font [#1048].
+// queryCommandValue() reports the pending style as well as the font of the text around the
+// selection. 'tt' is the editor's own value for "Fixed Width"; size "3" is the default size.
+function typingFont() {
+  try {
+    if (typeof document.queryCommandValue !== 'function') return null;
+    const face = String(document.queryCommandValue('fontName') ?? '').trim();
+    let size = String(document.queryCommandValue('fontSize') ?? '').trim();
+    if (size === '3') size = '';
+    return (face || size) ? { face, size } : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+// The elements an inline run stops at. Anything else (text, <b>, <a>, <code>, <br>...) is inline.
+// The structural children of a table, a <details> and a <fieldset> (CAPTION, COLGROUP, SUMMARY,
+// LEGEND) are here too: a <font> directly inside a <table> is moved out of it by the HTML parser
+// (foster parenting), and one before a <summary> or a <legend> takes its place as first child.
+const MZTA_BLOCK_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'CAPTION', 'CENTER',
+  'COLGROUP', 'DD', 'DETAILS', 'DIR', 'DIV', 'DL', 'DT', 'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER',
+  'FORM', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HGROUP', 'HR', 'LEGEND', 'LI', 'MAIN', 'MENU',
+  'NAV', 'OL', 'P', 'PRE', 'SECTION', 'SUMMARY', 'TABLE', 'TBODY', 'TD', 'TFOOT', 'TH', 'THEAD', 'TR',
+  'UL']);
+const MZTA_HEADING_TAGS = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+
+// The answer's HTML with the typing font applied as Thunderbird applies it to typed text: each run
+// of inline content inside each block wrapped in a <tt> (face 'tt') or <font face>, and a
+// <font size>. A <font> cannot wrap a block, hence one per run. Left alone: runs with no text (a
+// lone <br> spacer), the content of a <pre> (it keeps its own fixed-width font) and, for the size,
+// the content of a heading (it keeps its own size).
+// Always the serialization of the parsed body's children (never a nested <body>), font or not:
+// the markup insertIntoEditor() hands to insertHTML, parsed once.
+function applyTypingFont(html, font) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  if (!font) return doc.body.innerHTML;
+  const wrap = (nodes, withSize) => {
+    if (!nodes.some(n => n.textContent.trim() !== '')) return;
+    let outer = null, inner = null;
+    const add = el => { if (inner) inner.appendChild(el); else outer = el; inner = el; };
+    if (font.face === 'tt') add(doc.createElement('tt'));
+    const fontEl = doc.createElement('font');
+    if (font.face && font.face !== 'tt') fontEl.setAttribute('face', font.face);
+    if (font.size && withSize) fontEl.setAttribute('size', font.size);
+    if (fontEl.attributes.length) add(fontEl);
+    if (!outer) return;
+    nodes[0].before(outer);
+    nodes.forEach(n => inner.appendChild(n));
+  };
+  const walk = (container, withSize) => {
+    let run = [];
+    for (const node of Array.from(container.childNodes)) {
+      // nodeType, not instanceof: a DOMParser document has no window (defaultView is null).
+      if (node.nodeType === 1 && MZTA_BLOCK_TAGS.has(node.tagName)) {
+        wrap(run, withSize);
+        run = [];
+        if (node.tagName !== 'PRE') walk(node, withSize && !MZTA_HEADING_TAGS.has(node.tagName));
+      } else {
+        run.push(node);
+      }
+    }
+    wrap(run, withSize);
+  };
+  walk(doc.body, true);
+  return doc.body.innerHTML;
+}
+
+// The insertion of replaceSelectedText, insertAtCaret and insertReply. It goes through the editor
 // (document.execCommand), so it is one transaction of the editor's undo stack: one Ctrl+Z
 // restores the text it replaced, Ctrl+Y / Ctrl+Shift+Z redoes it. A DOM mutation bypasses the transaction
 // manager, and the old way of making it undoable - two compose.setComposeDetails() calls
 // from the background, issue #34 - stopped working in Thunderbird 143 (bug 1975127): there
 // every setComposeDetails({body}) clears the undo history. So nothing may write the body
 // through the compose API after this, or the undo entry just created is gone.
-function insertIntoEditor(range, text, isPlainText) {
+//
+// `font` (HTML only): the typing font to apply, read by the caller where the font belongs to
+// another moment (insertAtCaret: the caret saved by saveCaret), or null when the caller has
+// already applied it (insertReply, whose <br> spacer stays outside it). Omitted: read here.
+function insertIntoEditor(range, text, isPlainText, font) {
+  // Read before the focus and the selection change below: the editor drops its pending style
+  // as soon as the selection moves. [#1048]
+  if (!isPlainText) text = applyTypingFont(text, font === undefined ? typingFont() : font);
   try {
     // From the AI chat or the ChatGPT window the compose window is not focused, and an
     // editor command can then do nothing. Focus it first, then set the selection: focusing
@@ -133,10 +211,8 @@ function insertIntoEditor(range, text, isPlainText) {
     // Plain text: insertText, never a parse - in HTML a bare \n is collapsible whitespace,
     // which is how the whole message ended up as one line [#855]. One call for the whole
     // text, so it is one undo step; the plain text editor turns each \n into a line break.
-    // HTML: the serialization of the parsed body's children, never a nested <body>.
-    const ok = isPlainText
-      ? document.execCommand('insertText', false, text)
-      : document.execCommand('insertHTML', false, new DOMParser().parseFromString(text, 'text/html').body.innerHTML);
+    // HTML: the serialization of the parsed body's children (applyTypingFont), never a nested <body>.
+    const ok = document.execCommand(isPlainText ? 'insertText' : 'insertHTML', false, text);
     if (ok) return;
     console.error("[ThunderAI] Compose insertion: the editor refused the insertion, inserting it directly (not undoable)");
   } catch (e) {
@@ -159,6 +235,45 @@ function insertIntoEditor(range, text, isPlainText) {
     Array.from(doc.body.childNodes).forEach(node => fragment.appendChild(node));
     range.insertNode(fragment);
   }
+  // The caret after the inserted text, where the editor command leaves it. insertNode() on a
+  // collapsed range (deleteContents() above collapsed it) moves its end past what it inserted.
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+// A collapsed range at the start of the email: before everything but ThunderAI's own
+// elements, so above any quote or signature. With an empty body, inside it.
+function startOfBodyRange() {
+  let first = document.body.firstChild;
+  while (first && isInjectedNode(first)) first = first.nextSibling;
+  const r = document.createRange();
+  if (first) r.setStartBefore(first);
+  else r.selectNodeContents(document.body);
+  r.collapse(true);
+  return r;
+}
+
+// The caret an "insert at cursor" prompt (action "3") started from, saved by saveCaret before
+// anything else of the prompt runs. It cannot be read when the answer arrives: a prompt with
+// {%mail_typed_text%} autoselects the typed text when it starts (getOnlyTypedText), which takes
+// the caret away. A clone of the selection's range is a live Range: it follows the edits made
+// to the body in the meantime. One per compose window, so the latest prompt's wins.
+// {range, font}: the font is typingFont() at that moment, before the autoselect drops the
+// editor's pending style - it goes with the range, and is used only with it. [#1048]
+let _mztaSavedCaret = null;
+
+// The range itself when it is a usable place to insert at: inside the body (not, say, at the
+// document's root) and not inside one of ThunderAI's own elements. null otherwise.
+function usableCaret(range) {
+  if (!range) return null;
+  const body = document.body;
+  if (!body.contains(range.startContainer) || !body.contains(range.endContainer)) return null;
+  for (const node of Array.from(body.childNodes)) {
+    if (isInjectedNode(node) && (node.contains(range.startContainer) || node.contains(range.endContainer))) return null;
+  }
+  return range;
 }
 
 // The top-level block a reply's answer goes above: the first quoted mail (reply, or
@@ -413,6 +528,20 @@ function _removeToolbarItem(id) {
     _updateToolbarVisibility();
 }
 
+// The red notice at the top of a result panel whose result could not be saved (data.storage_error,
+// set by the background when the per-message storage write failed): the result is still shown
+// below it, and the notice says why it will not be there next time.
+function _buildStorageErrorNotice(errorText) {
+    const colors = _getThemeColors();
+    const ec = colors.summaryErr;
+    const notice = document.createElement('div');
+    notice.className = 'thunderai-storage-error';
+    notice.setAttribute('role', 'alert');
+    notice.style.cssText = `background-color: ${ec.bg}; color: ${ec.text}; border: 1px solid #cc0000; border-radius: 4px; padding: 2px 6px; margin-bottom: 4px; font-size: 12px; font-weight: normal; white-space: normal;`;
+    notice.textContent = browser.i18n.getMessage("storage_save_failed", [String(errorText)]);
+    return notice;
+}
+
 const _PANEL_ORDER = [
     'mzta-generic-error', 'mzta-generic-info',
     'mzta-spam-check-progress', 'mzta-spam-report-banner',
@@ -644,14 +773,45 @@ switch (message.command) {
       r = sel.getRangeAt(0).cloneRange();
       keepOutOfInjected(r);
     } else {
-      r = document.createRange();
-      let first = document.body.firstChild;
-      while (first && isInjectedNode(first)) first = first.nextSibling;
-      if (first) r.setStartBefore(first);
-      else r.selectNodeContents(document.body);
-      r.collapse(true);
+      r = startOfBodyRange();
     }
     insertIntoEditor(r, message.text, message.isPlainText === true);
+    return Promise.resolve(true);
+  }
+
+  case "saveCaret": {
+    const sel = window.getSelection();
+    _mztaSavedCaret = (sel && sel.rangeCount) ? { range: sel.getRangeAt(0).cloneRange(), font: typingFont() } : null;
+    return Promise.resolve(true);
+  }
+
+  case "insertAtCaret": {
+    // Action "3": the answer goes where the cursor was when the prompt started, with no
+    // confirmation and replacing nothing. In order: the caret saved by saveCaret, the current
+    // one, and with neither (an editor never clicked into) the start of the email, which is
+    // above any quote or signature. A selection is not replaced: the answer goes at its end.
+    const sel = window.getSelection();
+    const saved = usableCaret(_mztaSavedCaret?.range);
+    // The saved caret's font goes with it; with any other range, insertIntoEditor() reads it now.
+    const font = saved ? _mztaSavedCaret.font : undefined;
+    _mztaSavedCaret = null;
+    const current = saved ? null : usableCaret((sel && sel.rangeCount) ? sel.getRangeAt(0) : null);
+    let r;
+    if (saved || current) {
+      r = (saved || current).cloneRange();
+      r.collapse(false);
+      // A caret right before one of ThunderAI's own top-level elements goes after it:
+      // #mzta-container must stay the body's first child.
+      let next = r.startContainer === document.body ? document.body.childNodes[r.startOffset] : null;
+      while (next && isInjectedNode(next)) {
+        r.setStartAfter(next);
+        r.collapse(true);
+        next = next.nextSibling;
+      }
+    } else {
+      r = startOfBodyRange();
+    }
+    insertIntoEditor(r, message.text, message.isPlainText === true, font);
     return Promise.resolve(true);
   }
 
@@ -680,7 +840,8 @@ switch (message.command) {
       if (block) r.setEndBefore(block);
       const following = block || first;
       const spacer = following && !startsWithBreak(following) ? '<br>' : '';
-      insertIntoEditor(r, new DOMParser().parseFromString(message.text, 'text/html').body.innerHTML + spacer, false);
+      // The font on the answer only, so the <br> spacer stays outside it. [#1048]
+      insertIntoEditor(r, applyTypingFont(message.text, typingFont()) + spacer, false, null);
     }
     return Promise.resolve(true);
   }
@@ -743,16 +904,36 @@ switch (message.command) {
       lastNode = firstNode;
     }
 
-    //if(message.do_autoselect && selection.isCollapsed && firstNode && lastNode) {
-      if(message.do_autoselect && firstNode && lastNode) {
-      const range = document.createRange();
+    // The typed region as a detached range: its markup is read from it directly, so the
+    // html twin no longer depends on the range being put in the live selection. [#978]
+    let range = null;
+    if (firstNode && lastNode) {
+      range = document.createRange();
       range.setStartBefore(firstNode);
       range.setEndAfter(lastNode);
+    }
+
+    // Autoselect only when the user has no meaningful selection: the same case in which the
+    // background substitutes selection_text with the typed text (selection_text === '' after
+    // whitespace normalization and trim, mzta-menus.js). A real selection is left untouched,
+    // so the prompt and the replacement work on the same range. [#978]
+    const noUserSelection = !selection || selection.rangeCount === 0 || selection.isCollapsed
+      || selection.toString().trim() === '';
+    if (message.do_autoselect && range && noUserSelection) {
       selection.removeAllRanges();
       selection.addRange(range);
     }
 
-    return Promise.resolve(lines.text());
+    if (!message.with_html) {
+      return Promise.resolve(lines.text());
+    }
+    let html = '';
+    if (range) {
+      const div = document.createElement('div');
+      div.appendChild(range.cloneContents());
+      html = div.innerHTML;
+    }
+    return Promise.resolve({ text: lines.text(), html: html });
   }
 
   case "getOnlyQuotedText": {
@@ -970,8 +1151,11 @@ switch (message.command) {
     // import js/mzta-prefs.js (issue #163), and a direct read would ignore the enterprise
     // policy while a direct write would bypass its write guard. The background resolves them
     // through mztaPrefs, so the tag dialog sees exactly what auto-tagging uses.
-    function addTags_setExclusionList(add_tags_exclusions) {
-      browser.runtime.sendMessage({ command: "addtags_set_exclusions", list: add_tags_exclusions });
+    // The list shown is the EFFECTIVE one of the message's account (add_tags_account_settings):
+    // accountId is the exclusions_account_id the background returned with it, so the write
+    // goes to the list it came from ('' = the global list, otherwise that account's own list).
+    function addTags_setExclusionList(add_tags_exclusions, accountId = '') {
+      browser.runtime.sendMessage({ command: "addtags_set_exclusions", list: add_tags_exclusions, accountId: accountId });
     }
 
     // ===== This method is also defined in the file /js/mzta-addtags-exclusion-list.js
@@ -1118,7 +1302,7 @@ switch (message.command) {
       // what an unmanaged profile with no stored value would get anyway.
       let prefs_tags = null;
       try {
-        prefs_tags = await browser.runtime.sendMessage({ command: "addtags_get_exclusion_prefs" });
+        prefs_tags = await browser.runtime.sendMessage({ command: "addtags_get_exclusion_prefs", messageId: message.messageId });
       } catch (e) {
         console.error("[ThunderAI] Could not read the tag exclusion preferences: " + e);
       }
@@ -1130,6 +1314,9 @@ switch (message.command) {
       // per-tag "exclude" action is not offered at all (the background would refuse the
       // write anyway).
       const exclusions_locked = prefs_tags.exclusions_locked === true;
+      // Where the list comes from: '' for the global list, an account id when that account
+      // has its own list. Sent back with every write.
+      const exclusions_account_id = typeof prefs_tags.exclusions_account_id === 'string' ? prefs_tags.exclusions_account_id : '';
 
       // console.log(">>>>>>>>>>>>> add_tags_exclusions_list: " + JSON.stringify(add_tags_exclusions_list));
 
@@ -1175,14 +1362,14 @@ switch (message.command) {
             label.classList.add('tag_excluded');
             if (!add_tags_exclusions_list.some(ex => ex.toLowerCase() === tag_lc)) {
               add_tags_exclusions_list.push(tag_lc);
-              addTags_setExclusionList(add_tags_exclusions_list);
+              addTags_setExclusionList(add_tags_exclusions_list, exclusions_account_id);
             }
           } else {
             label.classList.remove('tag_excluded');
             const new_list = add_tags_exclusions_list.filter(ex => ex.toLowerCase() !== tag_lc);
             if (new_list.length !== add_tags_exclusions_list.length) {
               add_tags_exclusions_list = new_list;
-              addTags_setExclusionList(add_tags_exclusions_list);
+              addTags_setExclusionList(add_tags_exclusions_list, exclusions_account_id);
             }
           }
         });
@@ -1463,6 +1650,7 @@ switch (message.command) {
     spamMenu.style.display = 'none';
     topRow.appendChild(spamMenu);
 
+    if (data.storage_error) badge.appendChild(_buildStorageErrorNotice(data.storage_error));
     badge.appendChild(topRow);
 
     // Bottom row (only when expanded): branding right-aligned, hidden via zero height
@@ -1707,6 +1895,7 @@ switch (message.command) {
     const summaryInjectionWarning = _renderInjectionWarning(colors, summaryData.injection_findings);
     if (summaryInjectionWarning) summaryContainer.insertBefore(summaryInjectionWarning, summaryBody);
 
+    if (summaryData.storage_error) summaryContainer.prepend(_buildStorageErrorNotice(summaryData.storage_error));
     _addPanel('mzta-summary-banner', summaryContainer);
     return Promise.resolve(true);
   }
@@ -1980,6 +2169,7 @@ switch (message.command) {
     const translationInjectionWarning = _renderInjectionWarning(colors, translationData.injection_findings);
     if (translationInjectionWarning) translationContainer.insertBefore(translationInjectionWarning, translationTextWrapper);
 
+    if (translationData.storage_error) translationContainer.prepend(_buildStorageErrorNotice(translationData.storage_error));
     _addPanel('mzta-translation-banner', translationContainer);
     return Promise.resolve(true);
   }

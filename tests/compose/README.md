@@ -28,8 +28,8 @@ node --test tests/compose/99-harness-known-issues.test.mjs   # level 1: the know
 ` verbatim, markup kept literal, nothing sent to the background; the direct fallback: one `Text` node, logged |
 | `compose-07-display-captured` | the captured HTML mail in the message display | **A**: body text and HTML; then every panel, the badge and a dialog are drawn and none of it is read back, by any reading command |
 | `compose-08-display-extraction` | a hand-written newsletter in the message display | **A**: hidden elements in every spelling, `<style>`/`<script>`, Outlook markup, tables, lists; text stripped, HTML kept, selections untouched |
-| `compose-09-background-extraction` | the background page | **C**: `htmlBodyToPlainText()`, `getMailInlineTextParts()`, `{%mail_text_body%}` / `{%mail_plain_text_part%}` through `preparePrompt()`, `stripHtmlKeepLines()` |
-| `compose-10-panels` | the captured mail in the message display | **D**: summary, translation and spam panels shown / replaced / removed, their menus, own-message check, late spinners, max display length, generic error and info, order |
+| `compose-09-background-extraction` | the background page | **C**: `htmlBodyToPlainText()`, `getMailInlineTextParts()`, `{%mail_text_body%}` / `{%mail_plain_text_part%}` through `preparePrompt()`, the text body placeholders in `buildTranslationPrompt()`, `stripHtmlKeepLines()` |
+| `compose-10-panels` | the captured mail in the message display | **D**: summary, translation and spam panels shown / replaced / removed, their menus, own-message check, late spinners, max display length, generic error and info, order, the red notice of a result that could not be saved (`storage_error`, spec 01 "Per-Message Data Storage") |
 | `compose-11-sanitizer` | the captured mail in the message display | **D**: every payload of `sanitizer-payloads.json` through the summary and the translation panel |
 | `compose-12-dialogs` | the captured mail in the message display | **D**: the `getTags` confirmation dialog (exclusions, exact match, hiding, lock) and `sendAlert` |
 | `compose-13-reinjected` | a message display holding a previous instance's panels | **D**: the stale generating panels removed when the script is injected again |
@@ -39,6 +39,8 @@ node --test tests/compose/99-harness-known-issues.test.mjs   # level 1: the know
 | `compose-17-display-bodytext-new` | a live message display, captured: a new message written in Body Text mode | **A**: as 15; the last line followed straight by the signature `<div>` |
 | `compose-18-reply-insert` | a reply just opened: HTML bodies written per test, then the live plain text one of 04 | **B**: `insertReply` (`chatgpt_replyMessage`): one `insertHTML` replacing what precedes the first quote / forward / signature, the `<br>` spacer rule (#849), empty body, whole-document answer, ThunderAI's elements above it; plain text: one `insertText` with the blank line; the fallbacks; nothing sent to the background |
 | `compose-19-display-foreign-panels` | the live display of 15, with another add-on's banner above the mail and a footer below it | **A**: with `display`, only the top-level part containers are read (text and HTML), nested ones once, several in order; without it, or with no container, the whole body, as before |
+| `compose-20-insert-at-caret` | HTML bodies written per test (a reply with quote and signature, a new message with a signature, ThunderAI's container), then the live plain text one of 04 | **B**: `insertAtCaret` (action "3"): at the caret, a selection kept (the answer at its end), no caret → the start of the email above quote and signature, after ThunderAI's elements, the caret saved by `saveCaret` winning over the `{%mail_typed_text%}` autoselect, used once, following edits, unusable inside ThunderAI's elements; never a confirmation; the caret left after the answer (fallback too); plain text: one `insertText`; nothing sent to the background |
+| `compose-21-typing-font` | HTML bodies written per test | **B**: the compose font (#1048): the editor's pending style read before the focus and the selection change, each inline run wrapped in `<tt>` / `<font face>` / `<font size>` (not a run with no text, a `<pre>`, a heading's size; a caption / summary wrapped inside, never between it and its parent), the default font unchanged, a `queryCommandValue` missing or throwing neither; Replace, Insert at cursor (the font saved by `saveCaret` with its caret, dropped with it when unusable) and the reply (its `<br>` spacer outside the wrapper, inline answer too); plain text never wrapped; the fallback too |
 
 `99-harness-known-issues.test.mjs` (level 1) checks the known-issue file itself.
 
@@ -161,10 +163,11 @@ What the area found was fixed, and the spec updated where it described the old b
 - **The compose API**: what `replaceBody()` (the reply's fallback), `insertHtml()` and `isPlainTextCompose()` do with the
   body (`plainTextBody` vs `body`).
 - **The editor itself**: `document.execCommand()` is modelled (`stubEditor()` in `compose-doc.mjs`:
-  `insertHTML` / `insertText` on the current selection, or a refusal, or a throw). What Gecko's plain
-  text editor makes of a `
-`, the undo / redo stack and the focus are tested by hand in Thunderbird
-  (spec 01 "Replacing text in a compose window").
+  `insertHTML` / `insertText` on the current selection, or a refusal, or a throw; `queryCommandValue`
+  for `fontName` / `fontSize`, the pending style, dropped on every focus or selection change). The
+  values Gecko's `queryCommandValue` really returns and how it renders the font, what Gecko's plain
+  text editor makes of a `\n`, the undo / redo stack and the focus are tested by hand in Thunderbird
+  (spec 01 "Replacing text in a compose window", "The compose font").
 - **`buildSummaryPrompt()` / `buildTranslationPrompt()`**: they go through the functions tested here
   (`getMailInlineTextParts()`, `htmlBodyToPlainText()`, `preparePrompt()`), not end to end.
 - **The `<pre>` gap** spec 01 documents ("keeps its line breaks but not its internal indentation or

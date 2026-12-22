@@ -1,5 +1,6 @@
 // The prompt-injection guard's findings must survive the per-message cache, so the
 // warning banner is shown again when a stored summary or translation is reopened [#19].
+import 'fake-indexeddb/auto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { makeBrowserStub } from './helpers/browser-stub.js';
 
@@ -55,10 +56,26 @@ describe('stored injection findings', () => {
     const { summary, translation } = await stores();
     await summary.saveSummary({ summary: 's', summary_date: new Date(), injection_findings: [] }, '<c@x>');
     await translation.saveTranslation({ translated_text: 't', lang: 'German' }, '<c@x>');
-    const record = Object.values(local.data)[0];
-    expect('injection_findings' in record.summary).toBe(false);
-    expect('injection_findings' in record.translation).toBe(false);
+    const records = Object.values(local.data);
+    expect(records.length).toBe(2);
+    for (const record of records) expect('injection_findings' in record).toBe(false);
     expect('injection_findings' in await summary.loadSummary('<c@x>')).toBe(false);
     expect('injection_findings' in await translation.loadTranslation('<c@x>')).toBe(false);
+  });
+
+  it('the move of the 5.1.x records into the database keeps the findings', async () => {
+    const { migrateMessageDataToIndexedDB } = await import('../js/mzta-storage-migration.js');
+    browser.runtime.getManifest = () => ({ version: '5.3.0' });
+    local.data['msg:<old@x>'] = {
+      v: 1,
+      ts: 1000,
+      summary: { summary: 's', summary_html: '', error: false, message: '', summary_date: '2026-11-01T00:00:00.000Z', ts: 1000, injection_findings: FINDINGS },
+      translation: { translated_text: 't', translated_subject: '', translation_status: '1', lang: 'German', error: false, message: '', ts: 1000, injection_findings: FINDINGS },
+    };
+    await migrateMessageDataToIndexedDB();
+    const { summary, translation } = await stores();
+    expect((await summary.loadSummary('<old@x>')).injection_findings).toEqual(FINDINGS);
+    expect((await translation.loadTranslation('<old@x>')).injection_findings).toEqual(FINDINGS);
+    expect(Object.keys(local.data)).not.toContain('msg:<old@x>');
   });
 });
