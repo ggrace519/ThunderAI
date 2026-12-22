@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   check-and-update:
+    # fork: upstream's own automation; never act on the fork's PRs, issues or branches
+    if: github.repository == 'micz/ThunderAI'
     runs-on: ubuntu-latest
     steps:
       - name: Get latest release from npm registry
