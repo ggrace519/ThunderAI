@@ -6,6 +6,8 @@ untouched so upstream syncs merge cleanly.
 
 ## [Unreleased]
 
+## [5.3.0-fork.1] - 2026-12-22
+
 ### Changed
 - Updated to upstream ThunderAI **5.3.0** (from 5.1.1). ChatGPT Web works again
   with the new ChatGPT interface; saved spam reports, summaries and translations
