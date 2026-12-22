@@ -92,7 +92,9 @@ can be distributed directly.
 - **Automation.** `prepare-release.yml` runs after CI passes on every `develop` push and, while
   `[Unreleased]` has entries, keeps a release PR into `develop` open and refreshed (changelog rolled,
   manifest version set). No command is ever needed: releasing means merging that PR, then the
-  promotion PR. `release.yml` runs on every `main` push and, when the manifest
+  promotion PR. The release PR is made as the release app, like the promotion PR, so its checks run
+  without an approval; its commit is built on a scratch branch, because GitHub closes a PR whose
+  branch is reset to its base. `release.yml` runs on every `main` push and, when the manifest
   carries an untagged fork version, tags `main` and publishes the release. Tagging and releasing are
   one workflow because a tag pushed with `GITHUB_TOKEN` starts no other workflow. The logic is in
   `.github/scripts/fork-release.mjs`, unit-tested in `test/fork-release.test.js`.
