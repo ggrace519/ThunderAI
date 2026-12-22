@@ -7,8 +7,9 @@
 # promotion (its tag does not exist yet). See DECISIONS.md "Fork release channel".
 #
 # The commit is made through the GitHub API (ghcommit-action), so it shows as Verified.
-# GitHub does not start workflows for PRs opened with GITHUB_TOKEN, so the release PR shows no
-# checks; CI runs on the develop push after the merge and on the promotion PR.
+# The branch, the commit and the PR are made as the release app (the one promote.yml uses), so CI
+# runs on the release PR by itself. While RELEASE_APP_CLIENT_ID is unset they fall back to
+# GITHUB_TOKEN, and GitHub holds the PR's checks until someone approves the run.
 name: prepare-release
 
 on:
@@ -61,21 +62,32 @@ jobs:
         if: steps.pending.outputs.action == 'prepare'
         run: node .github/scripts/fork-release.mjs prepare "$(date -u +%F)"
 
-      # The branch is reset to the current develop on every run, so an open release PR always
-      # carries every entry merged so far.
-      - name: Create or reset the release branch
+      # No continue-on-error: an app that is configured but cannot mint a token fails the run
+      # instead of quietly falling back to GITHUB_TOKEN.
+      - name: Mint the app token
+        id: app
+        if: steps.pending.outputs.action == 'prepare' && vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The release branch is rebuilt on the current develop on every run, so an open release PR
+      # always carries every entry merged so far. The commit is made on a scratch branch and the
+      # release branch then moves to it in one step: GitHub closes a PR whose branch points at its
+      # base, even for a moment.
+      - name: Create or reset the scratch branch
         if: steps.pending.outputs.action == 'prepare'
         env:
-          GH_TOKEN: ${{ github.token }}
-          BRANCH: ${{ steps.prep.outputs.branch }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          STAGING: ${{ steps.prep.outputs.branch }}-staging
         run: |
           set -euo pipefail
-          SHA=$(git rev-parse HEAD)
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" -f "sha=$SHA" -F force=true > /dev/null
-          else
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$SHA" > /dev/null
-          fi
+          # Left behind only by a run that failed halfway.
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$STAGING" > /dev/null 2>&1 || true
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/heads/$STAGING" -f "sha=$(git rev-parse HEAD)" > /dev/null
 
       - name: Commit
         if: steps.pending.outputs.action == 'prepare'
@@ -83,15 +95,35 @@ jobs:
         with:
           commit_message: "docs(release): roll fork changelog into ${{ steps.prep.outputs.version }}"
           repo: ${{ github.repository }}
-          branch: ${{ steps.prep.outputs.branch }}
+          branch: ${{ steps.prep.outputs.branch }}-staging
           file_pattern: 'FORK_CHANGELOG.md manifest.json'
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
+
+      - name: Move the release branch to the commit
+        if: steps.pending.outputs.action == 'prepare'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          BRANCH: ${{ steps.prep.outputs.branch }}
+          STAGING: ${{ steps.prep.outputs.branch }}-staging
+        run: |
+          set -euo pipefail
+          SHA=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$STAGING" --jq .object.sha)
+          if [ "$SHA" = "$(git rev-parse HEAD)" ]; then
+            echo "::error::The changelog roll was not committed to $STAGING"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" -f "sha=$SHA" -F force=true > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/heads/$BRANCH" -f "sha=$SHA" > /dev/null
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$STAGING" > /dev/null
 
       - name: Open the pull request, or leave the refreshed one open
         if: steps.pending.outputs.action == 'prepare'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           BRANCH: ${{ steps.prep.outputs.branch }}
           VERSION: ${{ steps.prep.outputs.version }}
           TAG: ${{ steps.prep.outputs.tag }}
